@@ -1,7 +1,20 @@
-# Config del Worker "aerointel-refresh" (botón Actualizar del dashboard).
+# Config del Worker "aerointel-refresh".
+# Hace dos cosas: sirve el botón "Actualizar" del dashboard y garantiza las dos ediciones
+# obligatorias del día (05:00 y 11:00 hora RD).
+#
 # Deploy:   npx wrangler@4 deploy          (desde este directorio)
 # Secret:   npx wrangler@4 secret put GITHUB_TOKEN
 #           (PAT fine-grained: solo repo aerointel · permiso Actions: Read and write)
+# Ver qué hizo un disparo programado:  npx wrangler@4 tail
 name = "aerointel-refresh"
 main = "worker.js"
 compatibility_date = "2026-07-01"
+
+# Los Cron Triggers de Cloudflare SÍ se ejecutan —a diferencia de los de GitHub Actions, que
+# son "best effort"—. Por eso las dos horas que tienen que salir sí o sí se vigilan desde aquí.
+# En UTC. Punta Cana es UTC−4 todo el año (RD no cambia la hora):
+#   08:57 UTC = 04:57 RD  → el periódico está listo para las 05:00
+#   14:57 UTC = 10:57 RD  → el periódico está listo para las 11:00
+# Siete minutos después del cron de GitHub (:50): si aquél salió, éste lo ve y no hace nada.
+[triggers]
+crons = ["57 8 * * *", "57 14 * * *"]

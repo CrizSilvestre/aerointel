@@ -4,12 +4,21 @@ name: AeroIntel update
 # GitHub Pages (y publica lo crítico a Mattermost si está configurado).
 on:
   schedule:
-    # Cadencia objetivo: ~1 HORA real (decisión 16 jul: menos corridas = menos tokens de Groq
-    # y más presupuesto de IA por edición). OJO: los crons de Actions son "best effort" —
-    # GitHub descarta ~2/3 de los disparos bajo carga (medido: 2/hora → mediana real 101 min;
-    # 4/hora → ~30-50 min). Con 3 boletos/hora la cadencia real ronda la hora. Para frescura
-    # inmediata está el botón "Actualizar" del dashboard (límite 30 min del lado del Worker).
-    - cron: "17 * * * *"
+    # Cadencia objetivo: cada 3 HORAS (decisión 9 sep 2026). Antes era ~1 h; el periódico no
+    # cambia tanto en una hora como para pagarlo en cuota de IA, y con 8 corridas al día en vez
+    # de 24 cada edición puede analizarse mejor. Para frescura inmediata sigue estando el botón
+    # "Actualizar" del dashboard (límite de 30 min, aplicado por el Worker — sin tocar).
+    #
+    # Los minutos NO son :00 a propósito: los crons de Actions son "best effort" y GitHub
+    # descarta disparos bajo carga, que es máxima en punto de hora. Minuto 50 esquiva la
+    # estampida y además deja la edición lista ANTES de la hora en que se la espera.
+    #
+    # LAS DOS OBLIGATORIAS — 05:00 y 11:00 hora RD. Punta Cana es UTC−4 todo el año (RD no
+    # tiene horario de verano), así que caen en 09:00 y 15:00 UTC. Las corridas de 08:50 y
+    # 14:50 UTC = 04:50 y 10:50 RD dejan el periódico recién hecho diez minutos antes de cada
+    # una. Como el cron de GitHub puede fallar, el Worker de Cloudflare vigila esas dos horas
+    # y dispara él mismo si no ha corrido nadie (worker/worker.js · scheduled).
+    - cron: "50 2,5,8,11,14,17,20,23 * * *"
   workflow_dispatch: {}          # permite correrlo a mano desde Actions
 
 permissions:
