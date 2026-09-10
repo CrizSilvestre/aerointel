@@ -48,7 +48,7 @@ def _parse_dt(s):
 
 _SCOPE_ES = {"AERODROME": "Aeródromo", "EN-ROUTE": "En ruta", "ENROUTE": "En ruta",
              "NAV WARNING": "Aviso a la navegación", "AERODROME/EN-ROUTE": "Aeródromo/En ruta",
-             "W": "Aviso", "A": "Aeródromo", "E": "En ruta", "AE": "Aeródromo/En ruta"}
+             "FIR": "FIR", "W": "Aviso", "A": "Aeródromo", "E": "En ruta", "AE": "Aeródromo/En ruta"}
 
 def _scope_es(s):
     return _SCOPE_ES.get(str(s or "").strip().upper(), str(s or "").title())
@@ -104,6 +104,11 @@ def interpret_heuristic(n):
         p = f"Pista {R}" if rwy else "Pista"
         if closed:
             return f"{p} cerrada. No disponible para despegues/aterrizajes en el período indicado; prever demoras o uso de pista alterna."
+        # "LTD TO TAX" = la pista queda SÓLO para rodaje. Es de las restricciones más fuertes
+        # que hay y caía en el cajón genérico ("Aviso sobre pista 09/27"), justo al lado del
+        # cierre del que es pareja. Un NOTAM así tiene que leerse sin abrir el texto crudo.
+        if re.search(r"\bLTD\s+TO\s+TAX\b|LIMITED TO TAXI", t):
+            return f"{p} limitada a rodaje: no se puede despegar ni aterrizar en ella, sólo usarla como calle de rodaje. Toda la operación de vuelo pasa a la otra pista."
         if wip:
             return f"{p} con trabajos en curso. Posibles restricciones; confirmar disponibilidad antes de operar."
         return f"Aviso sobre {p.lower()}. Revisar su efecto en las operaciones de pista."
@@ -207,6 +212,18 @@ def _demo_raw():
     ]
 
 
+# El identificador de un NOTAM se escribe de varias formas según quién lo sirva: la FAA manda
+# "A0475/26", SkyLink "A475/2026" y el texto crudo a veces "0475". Comparar cadenas es lo que
+# hacía que el descarte de reemplazados no descartara NUNCA nada contra SkyLink. Se compara el
+# PAR (número, año) y se acabó el problema.
+_ID_RE = re.compile(r"([A-Z]?)0*(\d{1,4})\s*/\s*(\d{2,4})")
+
+def _id_num_year(s):
+    """'A0475/26' · 'A475/2026' · 'A8/26' → (475, 26) · (475, 26) · (8, 26). None si no encaja."""
+    m = _ID_RE.search(str(s or "").upper())
+    return (int(m.group(2)), int(m.group(3)) % 100) if m else None
+
+
 # Un NOTAM de reemplazo (NOTAMR) o cancelación (NOTAMC) referencia al que sustituye. Si el
 # proveedor sigue listando el viejo junto a su sustituto, aquí se elimina el viejo.
 _REPL_RE = re.compile(r"NOTAM[RC]\s+([A-Z]?\d{1,4}/\d{2,4})")
@@ -215,15 +232,96 @@ def drop_replaced(items):
     dead = set()
     for n in items:
         for m in _REPL_RE.finditer((n.get("raw") or "") + " " + (n.get("body") or "")):
-            dead.add(m.group(1))
-    return [n for n in items if n["id"] not in dead]
+            k = _id_num_year(m.group(1))
+            if k:
+                dead.add(k)
+    return [n for n in items if _id_num_year(n.get("id")) not in dead]
 
 
-def _postprocess(out):
-    """Post-proceso común a todas las fuentes: sin expirados, sin reemplazados, orden operativo."""
-    out = drop_replaced([n for n in out if n["status"] != "expirado"])
+# ── La CHECKLIST manda ─────────────────────────────────────────────────────────────────────
+# Cada serie publica periódicamente un NOTAM de lista (Q-code QKKKK, cuerpo
+# "CHECKLIST YEAR=AAAA nnnn nnnn …"). Es la ÚNICA declaración de la autoridad sobre qué avisos
+# siguen vivos: lo que no está en ella se canceló o ya se incorporó al AIP. Sin leerla, una
+# lista de NOTAMs no es una lista, es un archivo que sólo crece.
+#
+# Auditoría del 9 sep 2026 (MDPC, vía SkyLink): 17 avisos en pantalla. La checklist A0525/26
+# no mencionaba A8, A10, A11, A208 ni A209 —de enero y marzo—, y tres de ellos llevaban escrito
+# en su propio texto "REF AIP MDPC AD 2-3" / "AD 2-17", es decir, ya publicados en el AIP.
+# Seis meses de avisos muertos ocupando la portada de operaciones.
+_CHECKLIST_RE = re.compile(r"CHECKLIST\s+YEAR\s*=\s*(\d{4})(.*)", re.I | re.S)
+_NUM4_RE = re.compile(r"\d{4}")
+
+def es_checklist(n):
+    """La checklist es administrativa: sirve para podar, nunca para mostrar. Un operador que
+    abre NOTAM quiere saber qué pista está cerrada, no leer un inventario de números."""
+    t = (n.get("raw") or "") + " " + (n.get("body") or "")
+    return bool(re.search(r"\bCHECKLIST\s+YEAR\s*=", t, re.I) or re.search(r"\bQKKKK\b", t))
+
+
+def parse_checklist(items):
+    """(año2, {números}, tope) del NOTAM de lista del lote, o None si no trae uno.
+
+    Sólo se leen los números CONSECUTIVOS tras "YEAR=AAAA" y se corta en el primer token que no
+    sea de cuatro dígitos: la cola del NOTAM trae texto libre ("LATEST AIP AMENDMENTS AIRAC AIP
+    AMDT 7-26 WEF 03 SEP 2026…") y esos dígitos no son avisos. Con menos de tres números no se
+    da por buena: podar con una lista que no se entendió es peor que no podar."""
+    for n in items:
+        m = _CHECKLIST_RE.search((n.get("body") or "") + " " + (n.get("raw") or ""))
+        if not m:
+            continue
+        nums = set()
+        for tok in m.group(2).split():
+            if not _NUM4_RE.fullmatch(tok):
+                break
+            nums.add(int(tok))
+        if len(nums) >= 3:
+            return int(m.group(1)) % 100, nums, max(nums)
+    return None
+
+
+def drop_by_checklist(items):
+    """Quita lo que la checklist declara muerto —y la checklist misma—.
+
+    Se poda SÓLO por debajo del número más alto de la lista. Un NOTAM emitido después de
+    publicarse la checklist no puede figurar en ella (A533/26, del 9 sep, contra una lista
+    cerrada en 0524) y darlo por muerto sería tirar justo el aviso más reciente."""
+    fuera = [n for n in items if not es_checklist(n)]
+    cl = parse_checklist(items)
+    if not cl:
+        return fuera
+    year, nums, tope = cl
+    vivos = []
+    for n in fuera:
+        k = _id_num_year(n.get("id"))
+        if k and k[1] == year and k[0] <= tope and k[0] not in nums:
+            continue
+        vivos.append(n)
+    return vivos
+
+
+def _ambito(n, icao):
+    """"estacion" o "fir". Un NOTAM de MDCS no es de otro aeropuerto: es del FIR de Santo
+    Domingo, el espacio aéreo dominicano entero. Afecta a PUJ, pero contarlo bajo el rótulo
+    "activos en la estación" es lo que hace que la cuenta no cuadre con la de la autoridad y
+    que un aviso de drones a 200 km parezca de la casa."""
+    loc = (n.get("location") or "").strip().upper()
+    if loc and icao and loc != str(icao).strip().upper():
+        return "fir"
+    return "fir" if str(n.get("scope") or "").lower().startswith("fir") else "estacion"
+
+
+def _postprocess(out, icao=ICAO_DEFAULT):
+    """Post-proceso común a todas las fuentes: sin expirados, sin reemplazados, sin lo que la
+    checklist da por muerto, con el ámbito marcado y en orden operativo."""
+    out = drop_by_checklist(drop_replaced([n for n in out if n["status"] != "expirado"]))
+    for n in out:
+        n["ambito"] = _ambito(n, icao)
     rank, sstat = {"alta": 0, "media": 1}, {"vigente": 0, "programado": 1}
-    out.sort(key=lambda n: (rank.get(n["importance"], 2), sstat.get(n["status"], 2), n["effective"] or ""))
+    # El ámbito ordena primero: los de la estación arriba, el FIR después. Dentro de cada
+    # bloque manda la importancia, luego el estado y luego la fecha.
+    out.sort(key=lambda n: (0 if n["ambito"] == "estacion" else 1,
+                            rank.get(n["importance"], 2), sstat.get(n["status"], 2),
+                            n["effective"] or ""))
     return out
 
 
@@ -269,7 +367,7 @@ def fetch_notams_faa(icao=ICAO_DEFAULT, timeout=20):
         ctx = ssl._create_unverified_context()
         raw = json.loads(urllib.request.urlopen(req, timeout=timeout, context=ctx).read())
     items = [i for i in (raw.get("notamList") or []) if not i.get("cancelledOrExpired")]
-    return _postprocess([normalize(_faa_to_raw(i)) for i in items])
+    return _postprocess([normalize(_faa_to_raw(i)) for i in items], icao)
 
 
 def fetch_notams_skylink(icao=ICAO_DEFAULT, key=None, timeout=25):
@@ -291,7 +389,7 @@ def fetch_notams_skylink(icao=ICAO_DEFAULT, key=None, timeout=25):
         return [], f"HTTP {e.code} {msg}".strip()
     except Exception as e:
         return [], f"{type(e).__name__}: {e}"
-    out = _postprocess([normalize(n) for n in (raw.get("notams") or [])])
+    out = _postprocess([normalize(n) for n in (raw.get("notams") or [])], icao)
     for n in out:                                   # etiquetar el origen real de estos datos
         if n["source"] == SOURCE_NAME:
             n["source"] = SOURCE_NAME_SKYLINK
@@ -302,7 +400,7 @@ def fetch_notams(icao=ICAO_DEFAULT, key=None, timeout=25):
     """Devuelve (lista_normalizada, error|None). Orden de fuentes: demo → FAA (oficial, sin
     clave) → SkyLink (respaldo con clave). Si todo falla, ([], error) y la sección se omite."""
     if os.environ.get("AEROINTEL_NOTAM_DEMO", "").lower() in ("1", "true", "yes"):
-        return _postprocess([normalize(n) for n in _demo_raw()]), None
+        return _postprocess([normalize(n) for n in _demo_raw()], icao), None
     try:
         return fetch_notams_faa(icao, timeout=timeout), None
     except Exception as e:

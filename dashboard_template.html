@@ -1957,7 +1957,7 @@
     const NAV = [['portada', 'Portada'], ['breaking', 'Última hora'],
     ...(EVENTS.some(isRD) ? [['rd', 'Rep. Dominicana']] : []),
     ['puj', 'Hub PUJ'],
-    ...(NOTAMS.length ? [['notam', `NOTAM ${NOTAMS.length}`]] : []),
+    ...(NOTAMS.length ? [['notam', `NOTAM ${NOTAMS.filter(esEstacion).length}`]] : []),
     ...(NAS.updated ? [['nas', (NAS.events || []).length ? `NAS EE.UU. ${NAS.events.length}` : 'NAS EE.UU. ✓']] : []),
     ...cats.map(c => ['cat:' + c, catOf(c).label])];
     let view = 'portada';
@@ -2115,22 +2115,36 @@
         <div class="nfoot">Fuente: ${esc(n.source || 'AIS/IDAC')}${n.source_url ? ` · <a href="${esc(n.source_url)}" target="_blank" rel="noopener">Ver fuente</a>` : ''}</div>
       </article>`;
     }
-    function notamView(high) {
-      const cards = NOTAMS.map(notamCard).join('') || `<p style="color:var(--muted)">Sin NOTAMs activos en la estación.</p>`;
-      // Resumen por sujeto operativo: da lectura de un vistazo y densidad a la sección.
-      const bySubj = {};
-      NOTAMS.forEach(n => { bySubj[n.subject] = (bySubj[n.subject] || 0) + 1; });
-      const sumChips = NOTAMS.length ? `<div class="notam-sum">
-        ${high ? `<span class="alta">Alta importancia · ${high}</span>` : ''}
+    // Un NOTAM de MDCS no es de Punta Cana: es del FIR de Santo Domingo —el espacio aéreo
+    // dominicano entero—. Afecta a PUJ, pero contarlo bajo «activos en la estación» hacía que
+    // la cuenta no cuadrara con la de la autoridad y que un aviso de drones a 200 km pareciera
+    // de la casa. Se separan, cada uno con su rótulo y su cuenta.
+    function esEstacion(n) { return (n.ambito || 'estacion') === 'estacion'; }
+    function notamChips(list) {
+      const alta = list.filter(n => n.importance === 'alta').length, bySubj = {};
+      list.forEach(n => { bySubj[n.subject] = (bySubj[n.subject] || 0) + 1; });
+      return list.length ? `<div class="notam-sum">
+        ${alta ? `<span class="alta">Alta importancia · ${alta}</span>` : ''}
         ${Object.entries(bySubj).sort((a, b) => b[1] - a[1]).map(([s, c]) => `<span>${esc(s)} · ${c}</span>`).join('')}
+      </div>` : '';
+    }
+    function notamView() {
+      const est = NOTAMS.filter(esEstacion), fir = NOTAMS.filter(n => !esEstacion(n));
+      const high = est.filter(n => n.importance === 'alta').length;
+      const cards = est.map(notamCard).join('') || `<p style="color:var(--muted)">Sin NOTAMs activos en la estación.</p>`;
+      const firBlock = fir.length ? `<div class="section" style="margin-top:26px">
+        <div class="section-h"><span class="t">Espacio aéreo dominicano · FIR MDCS</span><span class="rule"></span></div>
+        <div class="notam-note">Avisos del FIR de Santo Domingo — no son del aeródromo de Punta Cana, pero rigen en el espacio aéreo por el que se vuela hacia y desde PUJ · <b>${fir.length}</b> activos.</div>
+        ${notamChips(fir)}
+        <div class="notam-grid">${fir.map(notamCard).join('')}</div>
       </div>` : '';
       return `<div class="section">
         <div class="section-h"><span class="t">NOTAM · MDPC (Punta Cana)</span><span class="rule"></span></div>
-        <div class="notam-note">Avisos a la navegación aérea vigentes y programados en la estación · <b>${NOTAMS.length}</b> activos${high ? ` · <b style="color:var(--crit)">${high} de alta importancia</b>` : ''} · datos obtenidos ${agoText(BUILD_ISO)}.
-        <span class="notam-disc">Operativo y referencial — la fuente oficial es AIS/IDAC.</span></div>
-        ${sumChips}
+        <div class="notam-note">Avisos a la navegación aérea vigentes y programados en la estación · <b>${est.length}</b> activos${high ? ` · <b style="color:var(--crit)">${high} de alta importancia</b>` : ''} · datos obtenidos ${agoText(BUILD_ISO)}.
+        <span class="notam-disc">Operativo y referencial — la fuente oficial es AIS/IDAC. La lista se poda con el NOTAM de checklist de la serie: lo que la autoridad ya no lista, aquí no se muestra.</span></div>
+        ${notamChips(est)}
         <div class="notam-grid">${cards}</div>
-      </div>`;
+      </div>${firBlock}`;
     }
 
     // ── NAS (FAA): ground stops / programas de demora / cierres en EE.UU. — cascada a PUJ ──
@@ -2290,9 +2304,9 @@
         });
         main.innerHTML = html;
       } else if (view === 'notam') {
-        const high = NOTAMS.filter(n => n.importance === 'alta').length;
-        tc.innerHTML = `<b>${NOTAMS.length}</b> NOTAM activos`;
-        main.innerHTML = notamView(high);
+        const nEst = NOTAMS.filter(esEstacion).length, nFir = NOTAMS.length - nEst;
+        tc.innerHTML = `<b>${nEst}</b> NOTAM activos en MDPC${nFir ? ` · ${nFir} del FIR` : ''}`;
+        main.innerHTML = notamView();
       } else if (view === 'nas') {
         tc.innerHTML = `<b>${(NAS.events || []).length}</b> eventos NAS activos`;
         main.innerHTML = nasView();

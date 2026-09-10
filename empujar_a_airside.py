@@ -161,7 +161,11 @@ def leer_notams() -> list[dict]:
         # entero— y afecta a PUJ, pero NO es un aviso del aeródromo. Mezclarlos
         # bajo el rótulo «NOTAM · MDPC» hace que la lista no cuadre con la de la
         # FAA y que nadie sepa cuáles son de la casa.
-        es_fir = (n.get("scope") or "").lower().startswith("fir")
+        # `ambito` lo calcula ya notams.py comparando la estación pedida con el campo A) del
+        # NOTAM, que es el dato fiable; el scope sólo lo trae SkyLink. Se usa si viene, y si no
+        # se cae al scope —así el empujador sigue funcionando contra un /api/notams.json viejo.
+        es_fir = (n.get("ambito") or ("fir" if (n.get("scope") or "").lower().startswith("fir")
+                                      else "estacion")) == "fir"
         etiquetas = [n.get("location") or "", n.get("tipo") or ""]
         if es_fir:
             etiquetas.append("FIR")

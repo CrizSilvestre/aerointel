@@ -89,5 +89,41 @@ Los códigos IATA ambiguos (`PUJ`, `POP`, `STI`, `AZS`, `LRM`) se detectan **sol
 y con límite de palabra**. Ya hubo bugs por esto: "hijack" contenía "jac", "Mario Pujols"
 contenía "puj". No relajes esas regex.
 
+### NOTAM: la lista no es lo que devuelve el proveedor
+
+Un proveedor de NOTAM entrega lo que tiene, no lo que está vivo. Tres cosas separan una lista
+operativa de un archivero que sólo crece, y las tres están en `notams.py`:
+
+1. **La checklist manda.** Cada serie publica un NOTAM de lista (`QKKKK`, cuerpo
+   `CHECKLIST YEAR=AAAA nnnn nnnn …`) con los números que siguen vigentes. Lo que no está,
+   está muerto. Se poda **sólo por debajo del número más alto de la lista**: un aviso emitido
+   después de publicarse la checklist no puede figurar en ella, y darlo por muerto sería tirar
+   justo el más reciente. La checklist misma **no se muestra**: es administrativa.
+2. **MDCS no es MDPC.** `MDCS` es el FIR de Santo Domingo —el espacio aéreo dominicano
+   entero—, no otro aeropuerto. Afecta a PUJ, pero un aviso de drones a 200 km no es "activo
+   en la estación". Se separa con el campo `ambito`, y la cuenta del titular es la de la
+   estación.
+3. **El id se escribe distinto en cada fuente.** La FAA manda `A0475/26`, SkyLink
+   `A475/2026`, el texto crudo a veces `0475`. Compara siempre el par `(número, año)` con
+   `_id_num_year`. Comparar cadenas es lo que hacía que el descarte de reemplazados no
+   descartara nunca nada.
+
+Medido el 9 sep 2026 con datos reales de MDPC: 17 avisos en pantalla → 8 de la estación + 3
+del FIR. Los seis que sobraban eran cinco de enero y marzo ya incorporados al AIP (lo decía su
+propio texto: "REF AIP MDPC AD 2-3") más la checklist.
+
+**La fuente primaria está caída.** `notams.aim.faa.gov/notamSearch/search` devuelve `403` de
+Akamai desde el borde; el pipeline cae a SkyLink, que es justo el que infla. No intentes
+esquivar el bloqueo. La salida es la API oficial (`external-api.faa.gov/notamapi/v1`), que pide
+una clave gratuita del portal de desarrolladores de la FAA.
+
+### Cuidado con `python3` de Apple al probar mutaciones
+
+La Python del sistema (CommandLineTools) **no escribe el bytecode en `__pycache__` del repo**,
+sino en `~/Library/Caches/com.apple.python/<ruta absoluta>`. Una mutación que conserva el
+tamaño del fichero (`>= 3` → `>= 1`) y ocurre dentro del mismo segundo **no invalida ese
+caché**: se ejecuta el bytecode viejo y la prueba miente en las dos direcciones. Borra esa ruta
+entre mutaciones, o corre con `python3 -B`. Costó un rato entenderlo.
+
 Estilo del código: nombres en español para el dominio, comentarios escasos, funciones cortas,
 sin abstracciones prematuras. Escribe código que se parezca al que ya está alrededor.

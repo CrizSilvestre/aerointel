@@ -393,6 +393,12 @@ ok("notam · expirado se detecta", NT.normalize({"expiration": "2020-01-01T00:00
 ok("notam · lectura operativa no vacía", len(nd["lectura"]) > 20)
 ok("notam · lectura de RWY CLSD menciona pista", "pista" in NT.interpret_heuristic({"subject": "Pista", "body": "RWY 08/26 CLSD"}).lower())
 ok("notam · lectura ILS U/S menciona servicio", "servicio" in NT.interpret_heuristic({"subject": "Ayuda a navegación", "body": "ILS RWY 08 GP U/S"}).lower())
+# "LTD TO TAX" no es un aviso genérico: la pista queda sólo para rodaje. Se muestra al lado del
+# cierre del que es pareja (A474 y A475 de MDPC), así que no puede leerse igual que él ni caer
+# en el cajón de "revisar su efecto".
+_ltd = NT.interpret_heuristic({"subject": "Pista", "body": "RWY 09/27 LTD TO TAX"})
+ok("notam · LTD TO TAX se lee como limitada a rodaje", "rodaje" in _ltd and "09/27" in _ltd)
+ok("notam · LTD TO TAX no se confunde con un cierre", "cerrada" not in _ltd)
 # Fuente con enlace en cada NOTAM (como las noticias); el scope ya no se disfraza de fuente.
 ok("notam · fuente explícita se respeta", nd["source"] == "AIS")
 # Etiqueta CIERRE: los NOTAM con CLSD/CLOSED se marcan (pista, rodaje, plataforma…)
@@ -432,6 +438,69 @@ _fn = NT.normalize(_fr)
 ok("notam-faa · normaliza y clasifica", _fn["subject"] == "Plataforma" and _fn["status"] == "vigente")
 _frr = NT._faa_to_raw({"notamNumber": "A9/26", "icaoMessage": "A9/26 NOTAMR A8/26\nE) TWY B CLSD"})
 ok("notam-faa · tipo R detectado", _frr["type"] == "R")
+
+# ── La CHECKLIST manda: el NOTAM de lista es lo que separa una lista viva de un archivero ──
+# El caso real que lo motivó (MDPC, 9 sep 2026): 17 avisos en pantalla, cinco de ellos de
+# enero y marzo que la checklist ya no listaba y que decían en su propio texto "REF AIP MDPC
+# AD 2-3". Se reproduce aquí en pequeño, con la trampa incluida: un aviso MÁS NUEVO que la
+# checklist no puede estar en ella y NO se debe podar.
+ok("notam · id se normaliza entre formatos",
+   NT._id_num_year("A0475/26") == NT._id_num_year("A475/2026") == (475, 26)
+   and NT._id_num_year("A8/26") == (8, 26) and NT._id_num_year("basura") is None)
+
+_CL = "CHECKLIST YEAR=2026 0100 0200 0300 LATEST AIP AMENDMENTS AIRAC AIP AMDT 7-26 WEF 03 SEP 2026"
+ok("checklist · se lee y corta en el texto libre",
+   NT.parse_checklist([{"body": _CL, "raw": ""}]) == (26, {100, 200, 300}, 300))
+ok("checklist · sin NOTAM de lista devuelve None",
+   NT.parse_checklist([{"body": "RWY 08/26 CLSD", "raw": ""}]) is None)
+ok("checklist · una lista que no se entiende no autoriza a podar",
+   NT.parse_checklist([{"body": "CHECKLIST YEAR=2026 PART 1 OF 2", "raw": ""}]) is None)
+# El umbral tiene que MORDER: dos números sueltos son casi siempre un parseo a medias, y podar
+# con ellos borraría la serie entera. Con uno o dos no se poda; con tres sí.
+ok("checklist · con dos números no se da por buena",
+   NT.parse_checklist([{"body": "CHECKLIST YEAR=2026 0100 0200", "raw": ""}]) is None)
+ok("checklist · con tres ya se da por buena",
+   NT.parse_checklist([{"body": "CHECKLIST YEAR=2026 0100 0200 0300", "raw": ""}]) is not None)
+ok("checklist · se reconoce por Q-code aunque el cuerpo venga vacío",
+   NT.es_checklist({"raw": "A0525/26 NOTAMN Q) MDCS/QKKKK/K/K/K/000/999", "body": ""}))
+
+_lote = [
+    {"id": "A100/2026", "body": "TWY A CLSD", "raw": "", "status": "vigente",
+     "importance": "media", "effective": None, "location": "MDPC"},
+    {"id": "A50/2026",  "body": "ACFT STANDS 7A WITHDRAWN REF AIP MDPC AD 2-17", "raw": "",
+     "status": "vigente", "importance": "media", "effective": None, "location": "MDPC"},
+    {"id": "A400/2026", "body": "RWY 09/27 CLSD", "raw": "", "status": "vigente",
+     "importance": "alta", "effective": None, "location": "MDPC"},
+    {"id": "A525/2026", "body": _CL, "raw": "", "status": "vigente",
+     "importance": "media", "effective": None, "location": "MDCS"},
+]
+_vivos = [n["id"] for n in NT.drop_by_checklist(_lote)]
+ok("checklist · lo que la lista no menciona se cae", "A50/2026" not in _vivos)
+ok("checklist · lo que la lista menciona se queda", "A100/2026" in _vivos)
+ok("checklist · un aviso MÁS NUEVO que la lista NO se poda", "A400/2026" in _vivos)
+ok("checklist · la checklist no se muestra: se usa y se calla", "A525/2026" not in _vivos)
+ok("checklist · sin lista en el lote no se poda nada",
+   len(NT.drop_by_checklist(_lote[:3])) == 3)
+
+# Reemplazados: el formato del id difiere entre fuentes ("A0462/26" en el texto crudo,
+# "A462/2026" en el listado de SkyLink). Comparando cadenas no se descartaba NUNCA nada.
+_mix = [
+    {"id": "A462/2026", "raw": "A0462/26 NOTAMN E) ACFT STANDS B36 CLSD", "body": ""},
+    {"id": "A487/2026", "raw": "A0487/26 NOTAMR A0462/26 E) ACFT STANDS B36 B37 CLSD", "body": ""},
+]
+ok("notam · el reemplazado se cae aunque el id venga con otro formato",
+   [n["id"] for n in NT.drop_replaced(_mix)] == ["A487/2026"])
+
+# Ámbito: MDCS es el FIR de Santo Domingo, no «otro aeropuerto» ni la estación.
+ok("ámbito · MDPC es la estación", NT._ambito({"location": "MDPC"}, "MDPC") == "estacion")
+ok("ámbito · MDCS es FIR", NT._ambito({"location": "MDCS"}, "MDPC") == "fir")
+ok("ámbito · sin location manda el scope", NT._ambito({"scope": "FIR"}, "MDPC") == "fir")
+ok("ámbito · el postproceso pone la estación primero",
+   [n["ambito"] for n in NT._postprocess([
+       {"id": "A9/2026", "location": "MDCS", "status": "vigente", "importance": "alta",
+        "effective": None, "raw": "", "body": ""},
+       {"id": "A8/2026", "location": "MDPC", "status": "vigente", "importance": "media",
+        "effective": None, "raw": "", "body": ""}], "MDPC")] == ["estacion", "fir"])
 
 # ── NAS (FAA): parseo del XML de nasstatus.faa.gov (demo, sin red) ──
 import nas as NS
