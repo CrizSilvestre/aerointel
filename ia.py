@@ -73,12 +73,22 @@ _KEY_ALIASES = {"OPENROUTER_API_KEY": ("OPEN_ROUTER", "OPENROUTER_KEY")}
 
 
 def _http_reason(e):
-    """Mensaje corto del cuerpo de error del proveedor (para diagnosticar 401/402/etc.)."""
+    """Mensaje corto del cuerpo de error del proveedor (para diagnosticar 401/402/etc.).
+    El cuerpo de un HTTPError es un flujo que sólo se lee UNA vez, así que se cachea en el
+    propio error: llamar dos veces devolvía el mensaje bueno la primera y 'Bad Request' la
+    segunda, que es como un 400 con causa concreta acababa en el log sin decir nada."""
+    if hasattr(e, "_motivo"):
+        return e._motivo
     try:
         body = json.loads(e.read())
-        return (body.get("error") or {}).get("message") or body.get("message") or e.reason
+        motivo = (body.get("error") or {}).get("message") or body.get("message") or e.reason
     except Exception:
-        return getattr(e, "reason", "")
+        motivo = getattr(e, "reason", "")
+    try:
+        e._motivo = motivo
+    except Exception:
+        pass
+    return motivo
 
 
 def _get_key(key_env):
@@ -218,6 +228,8 @@ def modelos_de(prov):
 # por lo segundo sería tirar un modelo bueno, así que el 400 sólo cuenta si el texto habla del
 # modelo. El 404 no tiene ambigüedad.
 _MODELO_RE = re.compile(r"model|modelo|does not exist|decommission|deprecat", re.I)
+# Códigos que hablan de la CUENTA, no de la petición: apagan el proveedor el resto de la corrida.
+CODIGOS_DE_CUENTA = (401, 402, 403)
 
 
 def _modelo_no_existe(e, motivo=""):
@@ -283,16 +295,24 @@ def analyze(text, n_sources):
             try:
                 return _analyze_with(prov, text, model)
             except urllib.error.HTTPError as e:
+                motivo = _http_reason(e)      # se lee UNA vez: el cuerpo no se puede releer
                 if e.code == 429:             # cuota agotada → no reintentar este proveedor hoy
                     _DEAD_PROVIDERS.add(prov)
                     print(f"   ({prov}: cuota agotada (429) — se salta el resto de la corrida)")
                     break
-                if model and _modelo_no_existe(e, _http_reason(e)):
+                if model and _modelo_no_existe(e, motivo):
                     _DEAD_MODELS.add((prov, model))   # el modelo ya no está; el proveedor sí
-                    print(f"   ({prov}/{model}: HTTP {e.code} — {_http_reason(e)}; probando el siguiente modelo)")
+                    print(f"   ({prov}/{model}: HTTP {e.code} — {motivo}; probando el siguiente modelo)")
                     continue
-                _DEAD_PROVIDERS.add(prov)     # 401 clave inválida, 402 requiere créditos, etc.
-                print(f"   ({prov}: HTTP {e.code} — {_http_reason(e)}; se salta el resto de la corrida)")
+                if e.code in CODIGOS_DE_CUENTA:
+                    _DEAD_PROVIDERS.add(prov) # 401 clave inválida, 402 requiere créditos, etc.
+                    print(f"   ({prov}: HTTP {e.code} — {motivo}; se salta el resto de la corrida)")
+                    break
+                # Resto de 4xx: la petición de ESTE evento no le gustó (texto raro, filtro de
+                # contenido…). No es motivo para apagar el proveedor el resto de la corrida —
+                # tras dos análisis buenos, un 400 tumbaba los ocho restantes. Si fuera
+                # sistemático, el cortacircuito de 3 fallos seguidos lo para igual.
+                print(f"   ({prov}: HTTP {e.code} — {motivo}; este evento se queda en heurística)")
                 break
             except Exception as e:
                 print(f"   ({prov} falló: {type(e).__name__}: {e} — probando siguiente proveedor)")

@@ -426,6 +426,42 @@ ok("modelo · 400 por parámetro NO descarta el modelo",
    not IA._modelo_no_existe(_E(400), "'response_format' is not supported"))
 ok("modelo · 429 nunca es cosa del modelo", not IA._modelo_no_existe(_E(429), "rate limit"))
 
+# El cuerpo de un HTTPError se lee una sola vez. Llamarlo dos veces devolvía el mensaje bueno
+# y luego "Bad Request", que es como un 400 con causa concreta llegaba al log mudo.
+_cuerpo = _io2.BytesIO(b'{"error":{"message":"el motivo de verdad"}}')
+_err = _ue.HTTPError("u", 400, "Bad Request", {}, _cuerpo)
+ok("error · el motivo se lee del cuerpo", IA._http_reason(_err) == "el motivo de verdad")
+ok("error · y sigue disponible en la segunda llamada", IA._http_reason(_err) == "el motivo de verdad")
+
+# Un 400 de contenido NO apaga al proveedor: tras dos análisis buenos tumbaba los ocho restantes.
+IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
+_real_aw2 = IA._analyze_with
+_n_llam = {"n": 0}
+def _fake_400(prov, text, model=None):
+    _n_llam["n"] += 1
+    if "envenenado" in text:
+        raise _ue.HTTPError("u", 400, "Bad Request", {}, _io2.BytesIO(b'{"error":{"message":"contenido raro"}}'))
+    r = AN.analyze_heuristic(text, 1); r["_llm"] = True; r["_prov"] = prov; return r
+IA._analyze_with = _fake_400
+try:
+    IA.analyze("texto envenenado", 1)
+    ok("error · un 400 de contenido NO apaga el proveedor", "groq" not in IA._DEAD_PROVIDERS)
+    r = IA.analyze("Arajet vuelo normal", 1)
+    ok("error · el evento siguiente se analiza igual", r.get("_llm") is True and r.get("_prov") == "groq")
+finally:
+    IA._analyze_with = _real_aw2; IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
+
+# Un 401 sí es de cuenta: ese apaga el proveedor.
+IA._DEAD_PROVIDERS.clear()
+def _fake_401(prov, text, model=None):
+    raise _ue.HTTPError("u", 401, "Unauthorized", {}, _io2.BytesIO(b'{"error":{"message":"clave mala"}}'))
+IA._analyze_with = _fake_401
+try:
+    IA.analyze("lo que sea", 1)
+    ok("error · un 401 sí apaga el proveedor", "groq" in IA._DEAD_PROVIDERS)
+finally:
+    IA._analyze_with = _real_aw2; IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
+
 # El modo JSON se pide siempre; el de razonamiento además pide pensar poco y más margen.
 _p = IA._afinar_para_json({"max_tokens": 500}, "qwen/qwen3.6-27b")
 ok("json · se pide response_format json_object", _p["response_format"] == {"type": "json_object"})
