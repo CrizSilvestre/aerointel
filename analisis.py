@@ -3,11 +3,14 @@
 # heurístico por categoría, modelo de scoring explicable y ajustes deterministas finales.
 # QUÉ TOCAR AQUÍ: la redacción del editorial por categoría (_build_editorial), los pesos del
 # score (W_GEO/W_SEV/W_CAT) y los ajustes de ranking (recencia, ruido, piso RD).
-import re
+import os, re
 
 from ingesta import clean_title, age_hours
 from relevancia import (KW_RE, CRIT_RE, IMPORT_RE, detect_airlines, dr_tier, PUJ_DIRECT_RE,
                         NOISE_RE, RECAP_RE, ROUTINE_WX_RE, WX_RECOVERY_RE, WX_ACTIVE_RE)
+
+# Suelo del castigo por edad para lo crítico/importante: ver apply_ranking_adjustments.
+TOPE_CASTIGO_EDAD = int(os.environ.get("AEROINTEL_TOPE_CASTIGO_EDAD", "-12"))
 
 # ── Extracción de contexto del título para ángulo editorial dinámico ──
 _AIRPORTS_RE = re.compile(r'\b([A-Z]{3})\b')  # IATA codes
@@ -344,9 +347,11 @@ def apply_ranking_adjustments(ev):
     is_noise = bool(NOISE_RE.search(txt))
     # Recencia con peso FUERTE: la portada debe sentirse viva. Lo muy reciente sube; lo viejo
     # (>2 días) se hunde aunque sea importante, para que un evento de hace 4 días no lidere.
+    castigo_edad = 0
     if age is not None:
-        a["impact_score"] += (16 if age < 3 else 11 if age < 12 else 6 if age < 24 else
-                              0 if age < 48 else -12 if age < 96 else -22 if age < 168 else -34)
+        castigo_edad = (16 if age < 3 else 11 if age < 12 else 6 if age < 24 else
+                        0 if age < 48 else -12 if age < 96 else -22 if age < 168 else -34)
+        a["impact_score"] += castigo_edad
     # Ruido turístico/marketing: tope duro. Aunque mencione "hurricane"/"Caribbean" (lo que le daría
     # severidad alta), un artículo de reservas/turismo nunca debe superar el umbral de publicación.
     if is_noise:
@@ -369,6 +374,17 @@ def apply_ranking_adjustments(ev):
     if WX_RECOVERY_RE.search(txt) and not WX_ACTIVE_RE.search(txt) and a["severidad"] == "crítico":
         a["severidad"] = "info"
         a["impact_score"] -= 10
+    # El castigo por edad existe para que lo viejo no ENCABECE, no para que desaparezca. Son dos
+    # trabajos distintos y hasta ahora los hacía un solo número: el 14 sep 2026 el informe de
+    # investigación del NTSB sobre un accidente mortal quedaba fuera del periódico con 26 puntos
+    # (-22 por tener 5 días) mientras publicaba una campaña de promoción turística con 68.
+    # Un suceso de seguridad no deja de importar en cuatro días: se vuelve noticia vieja, que es
+    # justo lo que ya dice -12. Así que para crítico/importante el castigo se acota ahí — siguen
+    # hundiéndose en el orden, pero no se borran. El resto (info) conserva el castigo completo.
+    # Se aplica AQUÍ, no donde se calcula, porque la severidad todavía cambia más arriba
+    # (recap degrada crítico→importante; ruido y recuperación la bajan a info).
+    if castigo_edad < TOPE_CASTIGO_EDAD and a["severidad"] in ("crítico", "importante"):
+        a["impact_score"] += TOPE_CASTIGO_EDAD - castigo_edad
     # Piso para el núcleo RD: una noticia OPERATIVA de RD nunca debe quedar sepultada.
     # No aplica a ruido turístico/marketing aunque mencione "Punta Cana".
     if not is_noise and a["dr_tier"] == "core" and a["severidad"] != "info":

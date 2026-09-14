@@ -328,6 +328,44 @@ try:
 finally:
     IA.analyze = _real_analyze
 
+# ── El castigo por edad ordena, no borra (regresión del 14 sep 2026) ─────────
+# Con 5 días de antigüedad, el informe de investigación del NTSB sobre un accidente mortal
+# quedaba FUERA del periódico (-22 lo dejaba en 26) mientras publicaba promoción turística.
+# Para crítico/importante el castigo se acota en -12: siguen hundiéndose, no desaparecen.
+#
+# Las dos comprobaciones de abajo fijan el tope por AMBOS lados comparando 60 h contra 121 h,
+# que es donde el castigo salta de -12 a -22:
+#   · grave  → deben puntuar IGUAL      (el tope actúa: -22 se acota a -12)
+#   · menor  → deben diferir en 10      (castigo completo: el tope NO se regala)
+# Juntas matan las tres mutaciones: tope apagado, tope para todos, y tope mal calculado.
+import datetime as _dt
+def _ev_de(txt, horas, n=1):
+    dt = _dt.datetime.utcnow() - _dt.timedelta(hours=horas)   # age_hours compara en UTC naive
+    ev = {"items": [{"title": txt, "desc": "", "source": "t"}], "dt": dt, "_txt": txt}
+    ev["analysis"] = AN.analyze_heuristic(txt, n, dt)
+    AN.apply_ranking_adjustments(ev)
+    return ev["analysis"]
+
+_NTSB = "NTSB Issues Investigative Update on B-767 Runway Excursion Accident crash fatal"
+_g60, _g121, _gfresco = _ev_de(_NTSB, 60), _ev_de(_NTSB, 121), _ev_de(_NTSB, 1)
+ok("edad · un suceso grave de 5 días sigue publicando", _g121["impact_score"] >= 30)
+ok("edad · el tope vale exactamente -12 para lo grave (60 h == 121 h)",
+   _g121["impact_score"] == _g60["impact_score"])
+ok("edad · pero sigue rankeando por debajo del mismo suceso fresco",
+   _g121["impact_score"] < _gfresco["impact_score"])
+ok("edad · es la severidad grave la que da el trato", _g121["severidad"] in ("crítico", "importante"))
+
+_MENOR = "Copa Airlines expands Panama hub with additional Caribbean frequencies"
+_m60, _m121 = _ev_de(_MENOR, 60, 3), _ev_de(_MENOR, 121, 3)
+ok("edad · una nota menor NO recibe el tope (conserva los 10 puntos de castigo)",
+   _m60["severidad"] == "info" and _m60["impact_score"] - _m121["impact_score"] == 10)
+
+# El tope se decide con la severidad FINAL: un 'recap' degradado no se cuela usando la
+# severidad que tenía antes de degradarse.
+_recap = _ev_de("A look back at the crash that killed five: a timeline of the disaster", 121)
+ok("edad · el tope usa la severidad ya degradada, no la inicial",
+   _recap["impact_score"] < _g121["impact_score"])
+
 # ── Cadena de proveedores LLM: respaldo automático si el primario agota cuota ──
 _env_bak = {k: os.environ.get(k) for k in ("AEROINTEL_LLM", "GROQ_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY")}
 for k in _env_bak:
