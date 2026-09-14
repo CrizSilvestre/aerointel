@@ -35,13 +35,19 @@ def to_mattermost(ev):
 
 # ── Monitor de salud: aviso a Mattermost el DÍA que algo falle (fuente caída, NOTAM, LLM
 #    degradado), no semanas después. Solo se envía si hay algo que reportar. ──
-def health_payload(fails, total_sources, notam_err=None, llm_fallbacks=0, nas_err=None):
+def health_payload(fails, total_sources, notam_err=None, llm_fallbacks=0, nas_err=None,
+                   llm_apagado=None):
     lines = [f"- **{f['name']}**: {f['error']}" for f in fails]
+    # Un LLM que analiza CERO eventos no es una degradación: está apagado. Se dijo durante un mes
+    # como "N eventos cayeron a heurística" y se leyó como ruido. Ahora se nombra.
+    if llm_apagado:
+        lines.append(f"- **🔴 IA APAGADA**: 0 de {llm_apagado} eventos analizados. "
+                     "El periódico va entero con heurística de respaldo.")
     if notam_err:
         lines.append(f"- **NOTAM (SkyLink)**: {notam_err}")
     if nas_err:
         lines.append(f"- **NAS (FAA)**: {nas_err}")
-    if llm_fallbacks:
+    elif llm_fallbacks:
         lines.append(f"- **LLM**: {llm_fallbacks} evento(s) cayeron a heurística (rate limit/errores persistentes)")
     text = (f"**Monitor de salud de la corrida** · {len(fails)}/{total_sources} fuentes con fallo\n\n"
             + "\n".join(lines)

@@ -340,7 +340,7 @@ ok("cadena · groq + openrouter en orden", IA._provider_chain() == ["groq", "ope
 import urllib.error as _ue, io as _io2
 IA._DEAD_PROVIDERS.clear()
 _real_aw = IA._analyze_with
-def _fake_aw(prov, text):
+def _fake_aw(prov, text, model=None):
     if prov == "groq":
         raise _ue.HTTPError("u", 429, "Too Many", {}, _io2.BytesIO(b""))
     r = AN.analyze_heuristic(text, 1); r["_llm"] = True; r["_prov"] = prov; return r
@@ -350,7 +350,38 @@ try:
     ok("cadena · groq 429 → cae a openrouter", r.get("_prov") == "openrouter" and r.get("_llm") is True)
     ok("cadena · groq marcado muerto tras 429", "groq" in IA._DEAD_PROVIDERS)
 finally:
-    IA._analyze_with = _real_aw; IA._DEAD_PROVIDERS.clear()
+    IA._analyze_with = _real_aw; IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
+
+# ── Modelo retirado (404) ≠ proveedor muerto ─────────────────────────────────
+# El fallo que costó un mes de heurística: Groq apagó llama-3.3-70b-versatile el 16 ago 2026,
+# devolvió 404, y el código mataba a groq ENTERO en vez de probar el siguiente modelo.
+IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
+_vistos = []
+def _fake_404_primero(prov, text, model=None):
+    _vistos.append((prov, model))
+    if model == IA.OPENAI_PROVIDERS["groq"][1][0]:      # sólo el PRIMER modelo está retirado
+        raise _ue.HTTPError("u", 404, "model not found", {}, _io2.BytesIO(b""))
+    r = AN.analyze_heuristic(text, 1); r["_llm"] = True; r["_prov"] = prov; r["_model"] = model; return r
+IA._analyze_with = _fake_404_primero
+try:
+    r = IA.analyze("Arajet vuelo Punta Cana", 1)
+    ok("modelo · un 404 NO mata al proveedor", r.get("_prov") == "groq" and r.get("_llm") is True)
+    ok("modelo · se pasa al siguiente modelo del mismo proveedor",
+       r.get("_model") == IA.OPENAI_PROVIDERS["groq"][1][1])
+    ok("modelo · el retirado queda marcado, no se reintenta",
+       ("groq", IA.OPENAI_PROVIDERS["groq"][1][0]) in IA._DEAD_MODELS)
+    _n = len(_vistos)
+    IA.analyze("Otra nota cualquiera", 1)
+    ok("modelo · el segundo evento ya no prueba el modelo muerto", len(_vistos) - _n == 1)
+finally:
+    IA._analyze_with = _real_aw; IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
+
+# AEROINTEL_MODEL fijado a mano manda sobre la lista (el operador tiene la última palabra)
+os.environ["AEROINTEL_MODEL"] = "modelo-a-mano"
+ok("modelo · AEROINTEL_MODEL gana a la lista", IA.modelos_de("groq") == ["modelo-a-mano"])
+os.environ.pop("AEROINTEL_MODEL")
+ok("modelo · sin override se usa la lista del proveedor",
+   IA.modelos_de("groq") == list(IA.OPENAI_PROVIDERS["groq"][1]))
 for k, v in _env_bak.items():
     if v is None: os.environ.pop(k, None)
     else: os.environ[k] = v

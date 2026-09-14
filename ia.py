@@ -45,14 +45,22 @@ SYSTEM_PROMPT = (
     '"angulo_editorial":"Mayor presión sobre slots y handling en PUJ en la ventana matinal; refuerza la posición de '
     'Arajet como feeder andino y exige revisar rotaciones de rampa y mostradores.","confianza":0.8}')
 
-# Proveedores compatibles con la API de OpenAI (chat/completions). Free tier real:
-#   groq = Llama 3.3 70B (recomendado) · openrouter · cerebras.
+# Proveedores compatibles con la API de OpenAI (chat/completions).
+#
+# Cada proveedor trae una LISTA de modelos en orden de preferencia, no uno solo. La razón está
+# escrita con sangre: Groq apagó `llama-3.3-70b-versatile` el 16 ago 2026 y el pipeline se quedó
+# UN MES devolviendo heurística sin que nadie lo notara, porque un 404 de modelo mataba al
+# proveedor entero. Con lista, un modelo retirado sólo cuesta una petición fallida y se sigue
+# con el siguiente. Preferimos modelos INSTRUCTION-TUNED: los de razonamiento (gpt-oss, nemotron)
+# dejan 'content' vacío y devuelven JSON sucio, así que van detrás como último recurso.
 OPENAI_PROVIDERS = {
-    "groq":       ("https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", "GROQ_API_KEY"),
-    # OpenRouter retiró el Llama 3.3 70B gratis (jul 2026). gpt-oss/nemotron son de RAZONAMIENTO
-    # (dejan 'content' vacío y JSON sucio). Gemma 4 (instruction-tuned) devuelve JSON limpio y gratis.
-    "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "google/gemma-4-31b-it:free", "OPENROUTER_API_KEY"),
-    "cerebras":   ("https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", "CEREBRAS_API_KEY"),
+    "groq":       ("https://api.groq.com/openai/v1/chat/completions",
+                   ("qwen/qwen3.6-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"), "GROQ_API_KEY"),
+    # OpenRouter retiró el Llama 3.3 70B gratis (jul 2026). Gemma 4 devuelve JSON limpio y gratis.
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
+                   ("google/gemma-4-31b-it:free", "qwen/qwen3.6-27b:free"), "OPENROUTER_API_KEY"),
+    "cerebras":   ("https://api.cerebras.ai/v1/chat/completions",
+                   ("llama3.1-8b",), "CEREBRAS_API_KEY"),
 }
 
 # ── Resiliencia del LLM: reintentos con backoff. En free tier los 429 (rate limit) son normales;
@@ -164,10 +172,10 @@ def analyze_anthropic(text):
     return _parse_llm_json(raw["content"][0]["text"])
 
 
-def analyze_openai_compatible(text, prov):
-    base, default_model, key_env = OPENAI_PROVIDERS[prov]
+def analyze_openai_compatible(text, prov, model=None):
+    base, modelos, key_env = OPENAI_PROVIDERS[prov]
     key = _get_key(key_env)
-    model = os.environ.get("AEROINTEL_MODEL", default_model)
+    model = model or (modelos_de(prov) or list(modelos))[0]
     payload = {"model": model, "max_tokens": 500, "temperature": 0.2,
                "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": text[:4000]}]}
     raw = _llm_post(base, payload,
@@ -177,6 +185,40 @@ def analyze_openai_compatible(text, prov):
 
 # Proveedores con cuota agotada EN ESTA CORRIDA → no volver a intentarlos (evita quemar tiempo).
 _DEAD_PROVIDERS = set()
+# Modelos que el proveedor dice no tener (404/400). Es distinto de un proveedor muerto: la clave
+# sirve, el modelo no. Se descarta el modelo y se prueba el siguiente del MISMO proveedor.
+_DEAD_MODELS = set()
+
+
+def modelos_de(prov):
+    """Modelos vivos de un proveedor, en orden de preferencia. AEROINTEL_MODEL fija uno a mano
+    (y entonces manda ese y sólo ese: si el operador lo pide explícito, no lo contradecimos)."""
+    fijo = os.environ.get("AEROINTEL_MODEL")
+    if fijo:
+        return [fijo] if (prov, fijo) not in _DEAD_MODELS else []
+    _, modelos, _ = OPENAI_PROVIDERS[prov]
+    return [m for m in modelos if (prov, m) not in _DEAD_MODELS]
+
+
+def _modelo_no_existe(e):
+    """¿El error dice «ese modelo no existe» en vez de «no puedes seguir»? Groq responde 404 y
+    OpenRouter 400 para lo mismo. Esto NO debe matar al proveedor: sólo al modelo."""
+    return e.code in (400, 404)
+
+
+def _que_modelos_hay(prov):
+    """Diagnóstico de último recurso: cuando se acaban los candidatos de un proveedor, se le
+    pregunta QUÉ sirve hoy y se imprime. Así la próxima retirada de modelo se arregla leyendo
+    el log, en vez de tardar un mes en notarse. Nunca lanza: es información, no lógica."""
+    try:
+        base, _, key_env = OPENAI_PROVIDERS[prov]
+        req = urllib.request.Request(base.replace("/chat/completions", "/models"),
+            headers={"Authorization": f"Bearer {_get_key(key_env)}", "User-Agent": UA})
+        datos = json.loads(urllib.request.urlopen(req, timeout=20).read()).get("data", [])
+        ids = sorted(d.get("id", "") for d in datos if d.get("id"))
+        return ", ".join(ids[:25]) + (f" … (+{len(ids)-25})" if len(ids) > 25 else "")
+    except Exception as e:
+        return f"no se pudo consultar ({type(e).__name__})"
 
 
 def _provider_chain():
@@ -196,8 +238,8 @@ def _provider_chain():
     return chain
 
 
-def _analyze_with(prov, text):
-    r = analyze_anthropic(text) if prov == "anthropic" else analyze_openai_compatible(text, prov)
+def _analyze_with(prov, text, model=None):
+    r = analyze_anthropic(text) if prov == "anthropic" else analyze_openai_compatible(text, prov, model)
     r["_llm"] = True          # marca: análisis real de IA (no heurística de respaldo)
     r["_prov"] = prov
     return r
@@ -207,19 +249,32 @@ def analyze(text, n_sources):
     for prov in _provider_chain():
         if prov in _DEAD_PROVIDERS:
             continue
-        try:
-            return _analyze_with(prov, text)
-        except urllib.error.HTTPError as e:
-            if e.code == 429:                 # cuota agotada → no reintentar este proveedor hoy
+        if prov == "anthropic":               # un solo modelo; se comporta como antes
+            candidatos = [None]
+        else:
+            candidatos = modelos_de(prov)
+            if not candidatos:                # se agotaron los modelos conocidos del proveedor
                 _DEAD_PROVIDERS.add(prov)
-                print(f"   ({prov}: cuota agotada (429) — se salta el resto de la corrida)")
-            else:                             # 401 clave inválida, 402 requiere créditos, etc.
-                _DEAD_PROVIDERS.add(prov)     # error de config → no insistir en cada evento
+                print(f"   ({prov}: ningún modelo de la lista existe ya. Hoy ofrece: {_que_modelos_hay(prov)})")
+                continue
+        for model in candidatos:
+            try:
+                return _analyze_with(prov, text, model)
+            except urllib.error.HTTPError as e:
+                if e.code == 429:             # cuota agotada → no reintentar este proveedor hoy
+                    _DEAD_PROVIDERS.add(prov)
+                    print(f"   ({prov}: cuota agotada (429) — se salta el resto de la corrida)")
+                    break
+                if _modelo_no_existe(e) and model:
+                    _DEAD_MODELS.add((prov, model))   # el modelo ya no está; el proveedor sí
+                    print(f"   ({prov}/{model}: HTTP {e.code} — {_http_reason(e)}; probando el siguiente modelo)")
+                    continue
+                _DEAD_PROVIDERS.add(prov)     # 401 clave inválida, 402 requiere créditos, etc.
                 print(f"   ({prov}: HTTP {e.code} — {_http_reason(e)}; se salta el resto de la corrida)")
-            continue                          # probar el siguiente proveedor del respaldo
-        except Exception as e:
-            print(f"   ({prov} falló: {type(e).__name__}: {e} — probando siguiente proveedor)")
-            continue
+                break
+            except Exception as e:
+                print(f"   ({prov} falló: {type(e).__name__}: {e} — probando siguiente proveedor)")
+                break
     _LLM_STATS["fallbacks"] += 1
     return analyze_heuristic(text, n_sources)
 
@@ -289,15 +344,23 @@ def llm_complete(system, user, prov, max_tokens=220):
                 timeout=40)
             return raw["content"][0]["text"].strip()
         if prov in OPENAI_PROVIDERS:
-            base, default_model, key_env = OPENAI_PROVIDERS[prov]
+            base, _, key_env = OPENAI_PROVIDERS[prov]
             key = _get_key(key_env)
-            model = os.environ.get("AEROINTEL_MODEL", default_model)
-            payload = {"model": model, "max_tokens": max_tokens, "temperature": 0.2,
-                       "messages": [{"role": "system", "content": system}, {"role": "user", "content": user[:1500]}]}
-            raw = _llm_post(base, payload,
-                {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA},
-                timeout=40)
-            return _msg_text(raw)
+            # Igual que en analyze(): un modelo retirado no puede tumbar al proveedor.
+            for model in modelos_de(prov):
+                payload = {"model": model, "max_tokens": max_tokens, "temperature": 0.2,
+                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user[:1500]}]}
+                try:
+                    raw = _llm_post(base, payload,
+                        {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA},
+                        timeout=40)
+                    return _msg_text(raw)
+                except urllib.error.HTTPError as e:
+                    if _modelo_no_existe(e):
+                        _DEAD_MODELS.add((prov, model))
+                        continue
+                    raise
+            return None
     except urllib.error.HTTPError as e:
         if e.code == 429:
             _DEAD_PROVIDERS.add(prov)    # cuota agotada → saltar este proveedor el resto de la corrida

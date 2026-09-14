@@ -42,6 +42,7 @@ def main():
     mode = f"LLM · {prov}" if prov else "heurística (sin API key)"
     print(f"AeroIntel · MVP Fase 1 · {datetime.now():%Y-%m-%d %H:%M} · análisis: {mode}\n")
 
+    llm_apagado = 0                     # nº de eventos que la IA debía analizar y no analizó
     items, src_health = [], []
     for s in SOURCES:
         url = gnews_url(s) if s["type"] == "gnews" else s["url"]
@@ -95,6 +96,9 @@ def main():
         queue = (carousel + [e for e in events if id(e) not in car_set])[:top]
         done = upgrade_carousel_llm(queue, pause, apply_ranking_adjustments)
         print(f"  IA ({prov}): {done}/{len(queue)} eventos analizados — carrusel primero, luego el top.")
+        if queue and not done:
+            llm_apagado = len(queue)
+            print(f"  🔴 LA IA NO ANALIZÓ NADA ({prov}). El periódico sale con heurística de respaldo.")
         events.sort(key=lambda e: e["analysis"]["impact_score"], reverse=True)
         # la IA puede bajar un score bajo el umbral → segundo filtro (barato) para coherencia
         events = [e for e in events if e["analysis"]["impact_score"] >= MIN_SCORE]
@@ -180,8 +184,9 @@ def main():
     # Salud de la corrida: aviso solo si algo falló (fuente caída / NOTAM con clave / LLM degradado).
     src_fails = [h for h in src_health if not h["ok"]]
     notam_alert = notam_err if (notam_err and "sin clave" not in notam_err) else None
-    if src_fails or notam_alert or nas_err or _LLM_STATS["fallbacks"]:
+    if src_fails or notam_alert or nas_err or _LLM_STATS["fallbacks"] or llm_apagado:
         resumen = (f"⚠ salud: {len(src_fails)} fuente(s) caída(s)"
+                   + (f" · 🔴 IA APAGADA (0/{llm_apagado})" if llm_apagado else "")
                    + (f" · NOTAM: {notam_alert}" if notam_alert else "")
                    + (f" · NAS: {nas_err}" if nas_err else "")
                    + (f" · LLM→heurística: {_LLM_STATS['fallbacks']}" if _LLM_STATS["fallbacks"] else "")
@@ -189,7 +194,8 @@ def main():
         print(f"  {resumen}")
         if hook:
             try:
-                post(hook, health_payload(src_fails, len(SOURCES), notam_alert, _LLM_STATS["fallbacks"], nas_err))
+                post(hook, health_payload(src_fails, len(SOURCES), notam_alert, _LLM_STATS["fallbacks"],
+                                          nas_err, llm_apagado))
                 print("  → aviso de salud publicado en Mattermost ✓")
             except Exception as e:
                 print(f"  ⚠ no se pudo publicar el aviso de salud ({type(e).__name__}: {e})")
