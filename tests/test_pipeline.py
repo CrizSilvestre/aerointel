@@ -414,6 +414,26 @@ try:
 finally:
     IA._analyze_with = _real_aw; IA._DEAD_PROVIDERS.clear(); IA._DEAD_MODELS.clear()
 
+# Un 400 es ambiguo: puede ser «ese modelo no existe» o «ese parámetro no lo soporto».
+# Descartar el modelo por lo segundo sería tirar un modelo bueno cada vez que se añade
+# un parámetro nuevo (response_format, reasoning_effort…).
+class _E:                                  # HTTPError mínimo: sólo hace falta .code
+    def __init__(self, code): self.code = code
+ok("modelo · 404 = modelo retirado, sin discusión", IA._modelo_no_existe(_E(404), "whatever"))
+ok("modelo · 400 que habla del modelo = retirado",
+   IA._modelo_no_existe(_E(400), "The model `x` does not exist"))
+ok("modelo · 400 por parámetro NO descarta el modelo",
+   not IA._modelo_no_existe(_E(400), "'response_format' is not supported"))
+ok("modelo · 429 nunca es cosa del modelo", not IA._modelo_no_existe(_E(429), "rate limit"))
+
+# El modo JSON se pide siempre; el de razonamiento además pide pensar poco y más margen.
+_p = IA._afinar_para_json({"max_tokens": 500}, "qwen/qwen3.6-27b")
+ok("json · se pide response_format json_object", _p["response_format"] == {"type": "json_object"})
+ok("json · un modelo normal no toca su presupuesto", _p["max_tokens"] == 500 and "reasoning_effort" not in _p)
+_r = IA._afinar_para_json({"max_tokens": 500}, "openai/gpt-oss-120b")
+ok("json · el de razonamiento pide esfuerzo bajo", _r["reasoning_effort"] == "low")
+ok("json · y más tokens para que llegue a escribir el objeto", _r["max_tokens"] >= 1200)
+
 # AEROINTEL_MODEL fijado a mano manda sobre la lista (el operador tiene la última palabra)
 os.environ["AEROINTEL_MODEL"] = "modelo-a-mano"
 ok("modelo · AEROINTEL_MODEL gana a la lista", IA.modelos_de("groq") == ["modelo-a-mano"])

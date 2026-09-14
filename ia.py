@@ -172,12 +172,26 @@ def analyze_anthropic(text):
     return _parse_llm_json(raw["content"][0]["text"])
 
 
+def _afinar_para_json(payload, model):
+    """Ajustes para que la respuesta sea JSON y no un ensayo. `response_format` es el modo JSON
+    de la API de OpenAI (Groq y OpenRouter lo respetan). Los de RAZONAMIENTO además necesitan
+    que se les pida pensar poco y más margen de tokens: si no, se quedan sin presupuesto
+    razonando y devuelven texto sin el objeto — que es exactamente cómo fallaba gpt-oss."""
+    payload["response_format"] = {"type": "json_object"}
+    if "gpt-oss" in model or "reason" in model:
+        payload["reasoning_effort"] = "low"
+        payload["max_tokens"] = max(payload.get("max_tokens", 500), 1200)
+    return payload
+
+
 def analyze_openai_compatible(text, prov, model=None):
     base, modelos, key_env = OPENAI_PROVIDERS[prov]
     key = _get_key(key_env)
     model = model or (modelos_de(prov) or list(modelos))[0]
-    payload = {"model": model, "max_tokens": 500, "temperature": 0.2,
-               "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": text[:4000]}]}
+    payload = _afinar_para_json(
+        {"model": model, "max_tokens": 500, "temperature": 0.2,
+         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": text[:4000]}]},
+        model)
     raw = _llm_post(base, payload,
         {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA})
     return _parse_llm_json(_msg_text(raw))
@@ -200,10 +214,18 @@ def modelos_de(prov):
     return [m for m in modelos if (prov, m) not in _DEAD_MODELS]
 
 
-def _modelo_no_existe(e):
-    """¿El error dice «ese modelo no existe» en vez de «no puedes seguir»? Groq responde 404 y
-    OpenRouter 400 para lo mismo. Esto NO debe matar al proveedor: sólo al modelo."""
-    return e.code in (400, 404)
+# Un 400 puede ser «ese modelo no existe» o «ese parámetro no lo soporto». Descartar el modelo
+# por lo segundo sería tirar un modelo bueno, así que el 400 sólo cuenta si el texto habla del
+# modelo. El 404 no tiene ambigüedad.
+_MODELO_RE = re.compile(r"model|modelo|does not exist|decommission|deprecat", re.I)
+
+
+def _modelo_no_existe(e, motivo=""):
+    """¿El error dice «ese modelo no existe» en vez de «no puedes seguir»? Esto NO debe matar al
+    proveedor: sólo al modelo."""
+    if e.code == 404:
+        return True
+    return e.code == 400 and bool(_MODELO_RE.search(motivo or ""))
 
 
 def _que_modelos_hay(prov):
@@ -265,7 +287,7 @@ def analyze(text, n_sources):
                     _DEAD_PROVIDERS.add(prov)
                     print(f"   ({prov}: cuota agotada (429) — se salta el resto de la corrida)")
                     break
-                if _modelo_no_existe(e) and model:
+                if model and _modelo_no_existe(e, _http_reason(e)):
                     _DEAD_MODELS.add((prov, model))   # el modelo ya no está; el proveedor sí
                     print(f"   ({prov}/{model}: HTTP {e.code} — {_http_reason(e)}; probando el siguiente modelo)")
                     continue
@@ -350,13 +372,19 @@ def llm_complete(system, user, prov, max_tokens=220):
             for model in modelos_de(prov):
                 payload = {"model": model, "max_tokens": max_tokens, "temperature": 0.2,
                            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user[:1500]}]}
+                # Aquí se quiere PROSA (la lectura operativa del NOTAM), no JSON: nada de
+                # response_format. Pero el de razonamiento igual necesita que piense poco, o
+                # se queda sin tokens antes de escribir la frase.
+                if "gpt-oss" in model or "reason" in model:
+                    payload["reasoning_effort"] = "low"
+                    payload["max_tokens"] = max(max_tokens, 700)
                 try:
                     raw = _llm_post(base, payload,
                         {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA},
                         timeout=40)
                     return _msg_text(raw)
                 except urllib.error.HTTPError as e:
-                    if _modelo_no_existe(e):
+                    if _modelo_no_existe(e, _http_reason(e)):
                         _DEAD_MODELS.add((prov, model))
                         continue
                     raise

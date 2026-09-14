@@ -99,6 +99,11 @@ def main():
         if queue and not done:
             llm_apagado = len(queue)
             print(f"  🔴 LA IA NO ANALIZÓ NADA ({prov}). El periódico sale con heurística de respaldo.")
+            # Y se deja escrito QUÉ modelos sirve hoy el proveedor. Sin esta línea, averiguar
+            # que Groq había apagado el modelo costó un mes de heurística silenciosa.
+            from ia import OPENAI_PROVIDERS, _que_modelos_hay
+            if prov in OPENAI_PROVIDERS:
+                print(f"     {prov} ofrece hoy: {_que_modelos_hay(prov)}")
         events.sort(key=lambda e: e["analysis"]["impact_score"], reverse=True)
         # la IA puede bajar un score bajo el umbral → segundo filtro (barato) para coherencia
         events = [e for e in events if e["analysis"]["impact_score"] >= MIN_SCORE]
