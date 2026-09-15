@@ -95,7 +95,9 @@ def main():
         car_set = set(map(id, carousel))
         queue = (carousel + [e for e in events if id(e) not in car_set])[:top]
         done = upgrade_carousel_llm(queue, pause, apply_ranking_adjustments)
-        print(f"  IA ({prov}): {done}/{len(queue)} eventos analizados — carrusel primero, luego el top.")
+        usado = _LLM_STATS.get("modelo")
+        print(f"  IA ({prov}{'/' + usado if usado else ''}): {done}/{len(queue)} eventos analizados"
+              " — carrusel primero, luego el top.")
         if queue and not done:
             llm_apagado = len(queue)
             print(f"  🔴 LA IA NO ANALIZÓ NADA ({prov}). El periódico sale con heurística de respaldo.")

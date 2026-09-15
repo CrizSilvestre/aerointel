@@ -470,6 +470,41 @@ _r = IA._afinar_para_json({"max_tokens": 500}, "openai/gpt-oss-120b")
 ok("json · el de razonamiento pide esfuerzo bajo", _r["reasoning_effort"] == "low")
 ok("json · y más tokens para que llegue a escribir el objeto", _r["max_tokens"] >= 1200)
 
+# Groq valida el JSON de su propio modelo y a veces lo rechaza: «Failed to validate JSON».
+# Ahí el modo JSON estorba — se repite SIN él y se deja el objeto al parser tolerante.
+_llam = []
+def _fake_post(url, payload, headers, timeout=60, tries=None):
+    _llam.append(dict(payload))
+    if "response_format" in payload:
+        raise _ue.HTTPError("u", 400, "Bad Request", {},
+                            _io2.BytesIO(b'{"error":{"message":"Failed to validate JSON. Please adjust your prompt."}}'))
+    return {"choices": [{"message": {"content": '{"impact_score": 61, "categoria": "seguridad"}'}}]}
+_real_post = IA._llm_post
+IA._llm_post = _fake_post
+os.environ["GROQ_API_KEY"] = "x"
+try:
+    r = IA.analyze_openai_compatible("texto", "groq", "openai/gpt-oss-120b")
+    ok("json · si el proveedor rechaza su JSON, se repite sin modo JSON", r["impact_score"] == 61)
+    ok("json · el primer intento SÍ lo pedía", "response_format" in _llam[0])
+    ok("json · el segundo intento ya no", "response_format" not in _llam[1])
+    ok("json · y conserva el margen de tokens del que razona", _llam[1]["max_tokens"] >= 1200)
+    ok("json · queda anotado qué modelo respondió", IA._LLM_STATS["modelo"] == "openai/gpt-oss-120b")
+    # Un 400 que NO habla de JSON no se reintenta: repetirlo sin response_format fallaría
+    # igual y cuesta otra petición del presupuesto.
+    _otros = []
+    def _fake_400_contenido(url, payload, headers, timeout=60, tries=None):
+        _otros.append(1)
+        raise _ue.HTTPError("u", 400, "Bad Request", {},
+                            _io2.BytesIO(b'{"error":{"message":"content policy violation"}}'))
+    IA._llm_post = _fake_400_contenido
+    try:
+        IA.analyze_openai_compatible("texto", "groq", "openai/gpt-oss-120b")
+        ok("json · un 400 ajeno al JSON no se reintenta", False)
+    except _ue.HTTPError:
+        ok("json · un 400 ajeno al JSON no se reintenta", len(_otros) == 1)
+finally:
+    IA._llm_post = _real_post; IA._LLM_STATS["modelo"] = None
+
 # AEROINTEL_MODEL fijado a mano manda sobre la lista (el operador tiene la última palabra)
 os.environ["AEROINTEL_MODEL"] = "modelo-a-mano"
 ok("modelo · AEROINTEL_MODEL gana a la lista", IA.modelos_de("groq") == ["modelo-a-mano"])

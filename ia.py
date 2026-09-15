@@ -66,7 +66,7 @@ OPENAI_PROVIDERS = {
 # ── Resiliencia del LLM: reintentos con backoff. En free tier los 429 (rate limit) son normales;
 #    reintentar con espera recupera el análisis en vez de degradar a heurística. ──
 LLM_RETRIES = int(os.environ.get("AEROINTEL_LLM_RETRIES", "3"))
-_LLM_STATS = {"fallbacks": 0, "retries": 0}    # contadores de la corrida (salud → consola/Mattermost)
+_LLM_STATS = {"fallbacks": 0, "retries": 0, "modelo": None}   # contadores de la corrida (salud → consola/Mattermost)
 
 # Nombres alternativos aceptados para cada clave (comodidad: p. ej. el secret OPEN_ROUTER).
 _KEY_ALIASES = {"OPENROUTER_API_KEY": ("OPEN_ROUTER", "OPENROUTER_KEY")}
@@ -202,9 +202,23 @@ def analyze_openai_compatible(text, prov, model=None):
         {"model": model, "max_tokens": 500, "temperature": 0.2,
          "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": text[:4000]}]},
         model)
-    raw = _llm_post(base, payload,
-        {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA})
-    return _parse_llm_json(_msg_text(raw))
+    cab = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA}
+    try:
+        raw = _llm_post(base, payload, cab)
+    except urllib.error.HTTPError as e:
+        # Groq valida el JSON que genera su propio modelo y a veces lo rechaza:
+        # «Failed to validate JSON. Please adjust your prompt.» Ahí el modo JSON estorba más
+        # que ayuda — se repite la petición sin él y se deja el trabajo al parser, que ya sabe
+        # quitar cercas markdown y sacar el objeto de entre el texto. El margen de tokens y el
+        # esfuerzo de razonamiento bajo (lo que de verdad faltaba) se conservan.
+        if e.code == 400 and "json" in (_http_reason(e) or "").lower():
+            payload.pop("response_format", None)
+            raw = _llm_post(base, payload, cab)
+        else:
+            raise
+    r = _parse_llm_json(_msg_text(raw))
+    _LLM_STATS["modelo"] = model
+    return r
 
 
 # Proveedores con cuota agotada EN ESTA CORRIDA → no volver a intentarlos (evita quemar tiempo).
