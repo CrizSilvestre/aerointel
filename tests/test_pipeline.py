@@ -465,7 +465,9 @@ finally:
 # El modo JSON se pide siempre; el de razonamiento además pide pensar poco y más margen.
 _p = IA._afinar_para_json({"max_tokens": 500}, "qwen/qwen3.6-27b")
 ok("json · se pide response_format json_object", _p["response_format"] == {"type": "json_object"})
-ok("json · un modelo normal no toca su presupuesto", _p["max_tokens"] == 500 and "reasoning_effort" not in _p)
+ok("json · un modelo normal no recibe el trato de razonamiento", "reasoning_effort" not in _p)
+ok("json · pero sí el margen para que el objeto quepa entero",
+   _p["max_tokens"] == IA.TOKENS_ANALISIS and IA.TOKENS_ANALISIS >= 900)
 _r = IA._afinar_para_json({"max_tokens": 500}, "openai/gpt-oss-120b")
 ok("json · el de razonamiento pide esfuerzo bajo", _r["reasoning_effort"] == "low")
 ok("json · y más tokens para que llegue a escribir el objeto", _r["max_tokens"] >= 1200)
@@ -489,6 +491,18 @@ try:
     ok("json · el segundo intento ya no", "response_format" not in _llam[1])
     ok("json · y conserva el margen de tokens del que razona", _llam[1]["max_tokens"] >= 1200)
     ok("json · queda anotado qué modelo respondió", IA._LLM_STATS["modelo"] == "openai/gpt-oss-120b")
+    # 200 con el objeto cortado (se quedó sin tokens): se repite UNA vez con el doble de margen.
+    _tk = []
+    def _fake_cortado(url, payload, headers, timeout=60, tries=None):
+        _tk.append(payload["max_tokens"])
+        if len(_tk) == 1:
+            return {"choices": [{"message": {"content": '{"impact_score": 61, "categoria": "segu'}}]}
+        return {"choices": [{"message": {"content": '{"impact_score": 61, "categoria": "seguridad"}'}}]}
+    IA._llm_post = _fake_cortado
+    r = IA.analyze_openai_compatible("texto", "groq", "qwen/qwen3.6-27b")
+    ok("json · un objeto cortado se reintenta con más margen", r["impact_score"] == 61)
+    ok("json · y el margen del reintento es el doble", _tk[1] == _tk[0] * 2)
+
     # Un 400 que NO habla de JSON no se reintenta: repetirlo sin response_format fallaría
     # igual y cuesta otra petición del presupuesto.
     _otros = []

@@ -182,15 +182,23 @@ def analyze_anthropic(text):
     return _parse_llm_json(raw["content"][0]["text"])
 
 
+# Presupuesto de salida del análisis. El esquema tiene once campos y `angulo_editorial` es una
+# o dos frases: con 500 el modelo se quedaba a medias y el JSON llegaba cortado
+# («Expecting ',' delimiter: line 1 column 212»). Son diez llamadas por corrida: el margen sale
+# mucho más barato que perder el análisis.
+TOKENS_ANALISIS = int(os.environ.get("AEROINTEL_TOKENS_ANALISIS", "900"))
+
+
 def _afinar_para_json(payload, model):
     """Ajustes para que la respuesta sea JSON y no un ensayo. `response_format` es el modo JSON
     de la API de OpenAI (Groq y OpenRouter lo respetan). Los de RAZONAMIENTO además necesitan
-    que se les pida pensar poco y más margen de tokens: si no, se quedan sin presupuesto
-    razonando y devuelven texto sin el objeto — que es exactamente cómo fallaba gpt-oss."""
+    que se les pida pensar poco y aún más margen: si no, se quedan sin presupuesto razonando y
+    devuelven texto sin el objeto — que es exactamente cómo fallaba gpt-oss."""
     payload["response_format"] = {"type": "json_object"}
+    payload["max_tokens"] = max(payload.get("max_tokens", 0), TOKENS_ANALISIS)
     if "gpt-oss" in model or "reason" in model:
         payload["reasoning_effort"] = "low"
-        payload["max_tokens"] = max(payload.get("max_tokens", 500), 1200)
+        payload["max_tokens"] = max(payload["max_tokens"], 1200)
     return payload
 
 
@@ -204,19 +212,23 @@ def analyze_openai_compatible(text, prov, model=None):
         model)
     cab = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": UA}
     try:
-        raw = _llm_post(base, payload, cab)
+        r = _parse_llm_json(_msg_text(_llm_post(base, payload, cab)))
     except urllib.error.HTTPError as e:
         # Groq valida el JSON que genera su propio modelo y a veces lo rechaza:
         # «Failed to validate JSON. Please adjust your prompt.» Ahí el modo JSON estorba más
-        # que ayuda — se repite la petición sin él y se deja el trabajo al parser, que ya sabe
-        # quitar cercas markdown y sacar el objeto de entre el texto. El margen de tokens y el
-        # esfuerzo de razonamiento bajo (lo que de verdad faltaba) se conservan.
-        if e.code == 400 and "json" in (_http_reason(e) or "").lower():
-            payload.pop("response_format", None)
-            raw = _llm_post(base, payload, cab)
-        else:
+        # que ayuda — se repite sin él y se deja el objeto al parser, que ya sabe quitar cercas
+        # markdown y sacarlo de entre el texto.
+        if e.code != 400 or "json" not in (_http_reason(e) or "").lower():
             raise
-    r = _parse_llm_json(_msg_text(raw))
+        payload.pop("response_format", None)
+        r = _parse_llm_json(_msg_text(_llm_post(base, payload, cab)))
+    except (ValueError, KeyError, IndexError):
+        # Respondió 200 pero el objeto no se pudo leer. Casi siempre es que se quedó sin
+        # tokens a media frase, así que se repite UNA vez con el doble de margen. Si vuelve a
+        # fallar, sube la excepción y ese evento se queda en heurística.
+        _LLM_STATS["retries"] += 1
+        payload["max_tokens"] = payload.get("max_tokens", TOKENS_ANALISIS) * 2
+        r = _parse_llm_json(_msg_text(_llm_post(base, payload, cab)))
     _LLM_STATS["modelo"] = model
     return r
 
