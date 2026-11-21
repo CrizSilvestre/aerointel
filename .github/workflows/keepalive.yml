@@ -1,0 +1,23 @@
+name: Keepalive
+
+# GitHub desactiva los crons de un repo sin commits en 60 días (pasó el 14-nov-2026:
+# el periódico dejó de actualizarse 7 días). Un commit mensual mínimo lo evita.
+on:
+  schedule:
+    - cron: "17 6 1,15 * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          date -u +%Y-%m-%dT%H:%M:%SZ > .keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "chore: keepalive de los crons" && git push
