@@ -1,0 +1,59 @@
+name: Guardia de las 05:00 y las 11:00
+
+# Las dos ediciones OBLIGATORIAS del día (05:00 y 11:00 hora RD) no pueden depender de un solo
+# disparo: los crons de GitHub llegan entre 10 minutos y 3 horas tarde, o no llegan. Medido del
+# 10 al 23 dic 2026: varios días sin edición cerca de las 11:00, y el 21 ninguna de 05:46 a 16:28.
+#
+# Cómo lo asegura: varios boletos ANTES de cada hora. El primero que llega espera hasta diez
+# minutos antes (08:50 o 14:50 UTC), mira si ya hay una edición reciente y, si no, la lanza. Los
+# demás hacen cola, ven esa edición y se retiran. Si todos llegan tarde, la lanza el primero que
+# llegue. No depende del Worker de Cloudflare ni de ninguna Mac encendida.
+on:
+  schedule:
+    - cron: "7,37 7,13 * * *"
+    - cron: "7,27,47 8,14 * * *"
+  workflow_dispatch:
+    inputs:
+      ahora:
+        description: "Hora que se finge, solo para probar (UTC, p. ej. 2026-12-24T14:55:00Z). No lanza nada."
+        required: false
+
+permissions:
+  actions: write
+
+concurrency:
+  group: guardia
+  cancel-in-progress: false
+
+jobs:
+  guardia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 125
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      FINGIDA: ${{ inputs.ahora }}
+    steps:
+      - name: Esperar la hora y asegurar la edición
+        run: |
+          set -euo pipefail
+          ahora=$(date -u -d "${FINGIDA:-now}" +%s)
+          hoy=$(date -u -d "@$ahora" +%F)
+          meta=""
+          for h in 08:50 14:50; do
+            t=$(date -u -d "${hoy}T${h}:00Z" +%s)
+            # Desde 110 min antes hasta 3 h después: fuera de ahí el boleto llegó demasiado tarde.
+            if [ "$ahora" -ge $((t - 6600)) ] && [ "$ahora" -le $((t + 10800)) ]; then meta=$t; fi
+          done
+          if [ -z "$meta" ]; then echo "Ninguna edición obligatoria cerca: nada que hacer."; exit 0; fi
+          echo "Edición obligatoria: $(date -u -d "@$meta" +%H:%M) UTC"
+          falta=$((meta - ahora))
+          if [ -n "$FINGIDA" ]; then echo "PRUEBA: esperaría $((falta > 0 ? falta : 0)) s"
+          elif [ "$falta" -gt 0 ]; then echo "Espero $((falta / 60)) min"; sleep "$falta"; fi
+          # Vale una edición que empezó desde 20 min antes de la hora y no falló.
+          buena=$(gh api "repos/$REPO/actions/workflows/update.yml/runs?per_page=20" --jq \
+            "[.workflow_runs[] | select((.created_at | fromdateiso8601) >= $((meta - 1200))) | select(.status != \"completed\" or .conclusion == \"success\")] | length")
+          if [ "$buena" -gt 0 ]; then echo "Ya hay edición para esa hora: me retiro."; exit 0; fi
+          if [ -n "$FINGIDA" ]; then echo "PRUEBA: aquí se lanzaría la edición."; exit 0; fi
+          gh workflow run update.yml -R "$REPO"
+          echo "Edición lanzada."
